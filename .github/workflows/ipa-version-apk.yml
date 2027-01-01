@@ -1,0 +1,195 @@
+name: IPA - Synchroniser la version APK
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      simulation:
+        description: "Vérifier sans modifier Supabase"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ipa-publication-version
+  cancel-in-progress: false
+
+jobs:
+  synchronisation:
+    if: github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+      IPA_RELEASE_KEY: ${{ secrets.IPA_RELEASE_KEY }}
+      IPA_ANDROID_PACKAGE: ${{ vars.IPA_ANDROID_PACKAGE }}
+      IPA_CERT_SHA256: ${{ vars.IPA_CERT_SHA256 }}
+      IPA_SIMULATION: ${{ github.event_name == 'workflow_dispatch' && inputs.simulation }}
+    steps:
+      - name: Vérifier la release et synchroniser le versionCode
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          from urllib.parse import urlsplit
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError
+
+          REPO = "giscartchapnga/ipa-telechargement"
+          ROOT = "https://github.com/" + REPO + "/releases/download/"
+          API = "https://api.github.com/repos/" + REPO + "/releases/latest"
+
+          def latest():
+              req = Request(API, headers={
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                  "User-Agent": "ipa-release-sync"
+              })
+              with urlopen(req, timeout=45) as response:
+                  return json.load(response)
+
+          def apk_asset(release):
+              if release.get("draft") or release.get("prerelease"):
+                  sys.exit("Publication ignorée : brouillon ou préversion.")
+              apks = [a for a in release.get("assets", [])
+                      if a.get("name", "").lower().endswith(".apk")]
+              if len(apks) != 1 or apks[0].get("state") != "uploaded" or apks[0].get("size", 0) < 1:
+                  sys.exit("La release doit contenir exactement un APK entièrement chargé.")
+              a = apks[0]
+              link = a.get("browser_download_url", "")
+              if not link.startswith(ROOT) or not link.endswith(".apk"):
+                  sys.exit("Lien de téléchargement inattendu.")
+              return a
+
+          def sdk_tools():
+              sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+              if not sdk:
+                  sys.exit("SDK Android introuvable sur le runner.")
+              dirs = [p for p in (Path(sdk) / "build-tools").glob("*")
+                      if (p / "aapt").is_file() and (p / "apksigner").is_file()]
+              if not dirs:
+                  sys.exit("Android Build Tools introuvables.")
+              return sorted(dirs, key=lambda p: tuple(int(x) for x in re.findall(r"\d+", p.name)))[-1]
+
+          if os.environ.get("GITHUB_REPOSITORY", "").lower() != REPO:
+              sys.exit("Ce workflow est réservé au dépôt IPA.")
+          simulation = os.environ.get("IPA_SIMULATION", "").lower() == "true"
+          expected_package = os.environ.get("IPA_ANDROID_PACKAGE", "").strip()
+          if not expected_package:
+              sys.exit("Configurer IPA_ANDROID_PACKAGE avec l'applicationId Android réel.")
+
+          release = latest()
+          if os.environ.get("GITHUB_EVENT_NAME") == "release":
+              event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+              if event["release"]["id"] != release["id"]:
+                  print("Cette publication n'est pas la dernière release stable : aucune modification.")
+                  sys.exit(0)
+          asset = apk_asset(release)
+          download = asset["browser_download_url"]
+          tools = sdk_tools()
+
+          with tempfile.TemporaryDirectory() as tmp:
+              apk = Path(tmp) / "ipa.apk"
+              with urlopen(Request(download, headers={"User-Agent": "ipa-release-sync"}), timeout=120) as response:
+                  with apk.open("wb") as f:
+                      shutil.copyfileobj(response, f)
+              if apk.stat().st_size != asset["size"]:
+                  sys.exit("Taille APK incohérente : aucune modification.")
+              digest = asset.get("digest")
+              if isinstance(digest, str) and digest.startswith("sha256:"):
+                  h = hashlib.sha256()
+                  with apk.open("rb") as f:
+                      for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                          h.update(chunk)
+                  if h.hexdigest() != digest.split(":", 1)[1]:
+                      sys.exit("Empreinte du fichier APK incorrecte.")
+
+              badging = subprocess.check_output([str(tools / "aapt"), "dump", "badging", str(apk)], text=True)
+              line = next((x for x in badging.splitlines() if x.startswith("package: ")), "")
+              match = re.search(r"name='([^']+)'\s+versionCode='(\d+)'\s+versionName='([^']+)'", line)
+              if not match:
+                  sys.exit("Impossible de lire le manifeste de l'APK.")
+              package, code, version = match.groups()
+              build = int(code)
+              if package != expected_package or not 1 <= build <= 2100000000 or not 1 <= len(version.strip()) <= 60:
+                  sys.exit("Identité ou version Android incorrecte.")
+
+              signatures = subprocess.check_output([str(tools / "apksigner"), "verify", "--print-certs", str(apk)], text=True)
+              certs = re.findall(r"certificate SHA-256 digest:\s*([a-fA-F0-9]+)", signatures)
+              expected_cert = os.environ.get("IPA_CERT_SHA256", "").strip().replace(":", "").lower()
+              if len(certs) != 1:
+                  sys.exit("Un seul certificat de signature est attendu pour IPA.")
+              if not expected_cert and not simulation:
+                  sys.exit("Configurer IPA_CERT_SHA256 avec le certificat SHA-256 du précédent APK officiel.")
+              if expected_cert and (not re.fullmatch(r"[0-9a-f]{64}", expected_cert) or
+                                    expected_cert not in [c.lower() for c in certs]):
+                  sys.exit("Le certificat ne correspond pas à la clé de signature attendue.")
+              print("APK contrôlé : " + package)
+              print("versionCode =", build, "| versionName =", version)
+              print("Certificat SHA-256 :", ", ".join(certs))
+
+          # Si une release plus récente apparaît pendant le contrôle, ne pas appliquer l'ancienne.
+          actuelle = latest()
+          a = apk_asset(actuelle)
+          if actuelle["id"] != release["id"] or a["id"] != asset["id"] or a["size"] != asset["size"] or a.get("digest") != asset.get("digest"):
+              sys.exit("Release modifiée pendant la vérification : relancer le workflow.")
+          if simulation:
+              print("Simulation réussie : Supabase n'a pas été modifié.")
+              sys.exit(0)
+
+          url = os.environ.get("SUPABASE_URL", "").rstrip("/")
+          key = os.environ.get("SUPABASE_PUBLISHABLE_KEY", "")
+          secret = os.environ.get("IPA_RELEASE_KEY", "")
+          parsed = urlsplit(url)
+          if parsed.scheme != "https" or not re.fullmatch(r"[a-z0-9]+[.]supabase[.]co", parsed.netloc) or parsed.path or parsed.query or parsed.fragment:
+              sys.exit("SUPABASE_URL doit être l'URL HTTPS du projet Supabase.")
+          if not key or not re.fullmatch(r"[0-9a-f]{64}", secret):
+              sys.exit("Secrets de synchronisation absents ou invalides.")
+          if key.startswith("sb_secret_"):
+              sys.exit("Utiliser la clé publishable/anon, jamais la clé secrète service_role.")
+          if key.startswith("eyJ"):
+              # Refuser une clé JWT autre qu'anon : inspection non utilisée pour l'authentification.
+              import base64
+              try:
+                  part = key.split(".")[1]
+                  role = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))["role"]
+              except Exception:
+                  sys.exit("Clé API legacy invalide.")
+              if role != "anon":
+                  sys.exit("La clé API doit être anon.")
+          elif not key.startswith("sb_publishable_"):
+              sys.exit("Clé publishable/anon attendue.")
+
+          req = Request(url + "/rest/v1/rpc/ipa_android_publier_release",
+              data=json.dumps({"p_cle": secret, "p_build": build,
+                               "p_version": version, "p_url": download}).encode(),
+              headers={"apikey": key, "Content-Type": "application/json"},
+              method="POST")
+          # Empêcher un éventuel redirect HTTP de transmettre les secrets à un autre hôte.
+          from urllib.request import build_opener, HTTPRedirectHandler
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          try:
+              with build_opener(NoRedirect()).open(req, timeout=45) as response:
+                  result = json.load(response)
+          except HTTPError as e:
+              sys.exit("Échec de la synchronisation Supabase (HTTP " + str(e.code) + "). Vérifier SQL 08 et les secrets.")
+          if not isinstance(result, dict) or not isinstance(result.get("applique"), bool) or not isinstance(result.get("minimum"), int):
+              sys.exit("Réponse Supabase inattendue.")
+          print("Synchronisation terminée. Version minimale :", result["minimum"])
+          print("Nouvelle version imposée." if result["applique"] else "Minimum inchangé (version déjà appliquée ou plus ancienne).")
+          PY
